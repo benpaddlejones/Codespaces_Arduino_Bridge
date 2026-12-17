@@ -6,6 +6,97 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Same-day debugging iterations are grouped into their release milestone.
 
+## [2.0.4] - 2026-12-17
+
+Security and reliability release. No workflow changes for students; a few
+inputs that were never valid are now refused with a clear message.
+
+### Added
+
+- `arduinoBridge.allowedHosts` setting (user/machine settings only) for
+  port-forwarding setups other than localhost and GitHub Codespaces.
+
+### Security
+
+- Board and library details from package indexes (names, IDs, versions,
+  architectures) are now always HTML-escaped. A malicious third-party board
+  package index could previously inject script into the bridge page.
+- The bridge page is served with a full Content-Security-Policy that blocks
+  inline script and `eval`, so a missed escape cannot run code.
+- State-changing requests are accepted only from the bridge page itself
+  (`same-site` requests from other ports or forwarded hosts are refused),
+  and requests for unexpected hostnames are rejected to stop DNS-rebinding
+  attacks when running locally.
+- All requests that reach arduino-cli are validated: values that look like
+  command-line flags are refused; Git installs accept only `https://`,
+  `ssh://` or `git@host:repo.git`; ZIP installs must be an existing `.zip`
+  inside the workspace; board manager URLs must be `http(s)`.
+- Compiles requested from the browser are limited to the workspace, the
+  bundled tools and arduino-cli's own folders (library examples still work),
+  with symlinks resolved. The VS Code "Compile Sketch" command can still
+  compile any open sketch.
+- The browser no longer receives absolute container paths in compile
+  results.
+- Port detection no longer runs through a shell, and `serverPort` must be a
+  real port number.
+- The extension now declares that it does not run in untrusted workspaces.
+- Updated Express and its dependencies (critical/high `npm audit`
+  advisories in `proxy-addr`, `path-to-regexp`, `body-parser`, `qs`).
+- The legacy development server (`web-client/server.js`) no longer builds a
+  shell command from the URL and listens on loopback only.
+
+### Fixed
+
+- Unpinned entries in `arduino-requirements.txt` (e.g. `library Servo` with
+  no version) now install; the server previously rejected them.
+- The Board Manager's list of additional board URLs was always empty with
+  arduino-cli 1.x, which reports settings under a `config` key.
+- Editing `arduino-requirements.txt` now installs newly listed boards and
+  libraries straight away; the extension's own rewrites of the file are
+  ignored.
+- Text after a library version in `arduino-requirements.txt` (such as a
+  comment) is no longer read as part of the version.
+- `arduino-requirements.txt` is now always written sorted, so syncs no
+  longer reorder it and create noisy diffs.
+- Compiles, installs, uninstalls, upgrades, index updates and board-URL
+  changes now run one at a time instead of overlapping, avoiding
+  half-installed packages and clashing build folders.
+- Removing a library no longer also deletes its dependencies by default; a
+  dependency may have been installed on purpose or used directly by a
+  sketch.
+- A hung arduino-cli process is force-killed after its timeout instead of
+  blocking indefinitely; buffered output is capped at 64 MB.
+- Malformed or oversized request bodies get a JSON error instead of an HTML
+  page with a stack trace.
+- A request whose arguments arduino-cli cannot start with now returns an
+  error instead of never responding.
+- Board details no longer fail for identifiers containing `%`.
+- Learned-device mappings require numeric USB IDs (`true` was accepted as
+  ID 1).
+- VS Code now waits for the bridge server and its child processes to stop
+  when the extension shuts down.
+
+### Removed
+
+- The `arduinoBridge.sketchPaths` setting. It was never implemented, so
+  setting it had no effect; sketches are found by scanning the whole
+  workspace. Existing values in settings files are simply ignored.
+
+### Internal
+
+- New test suites, all part of `npm run test:all` and needing no network or
+  real arduino-cli:
+  - `test:server-api` (151 assertions) boots the real server against a fake
+    arduino-cli and checks request filtering, input validation on every
+    route, path containment, compile results, CLI serialisation, timeouts
+    and lifecycle.
+  - `test:client-render` (63) renders board and library cards with hostile
+    data and checks CSP compatibility.
+  - `test:env-sync` (42) covers `arduino-requirements.txt` parsing and the
+    sync controller end to end.
+  - `test:consistency` (20) static checks for settings, CLI-queue coverage,
+    route validation and JSON request headers.
+
 ## [2.0.3] - 2026-08-20
 
 ### Added
