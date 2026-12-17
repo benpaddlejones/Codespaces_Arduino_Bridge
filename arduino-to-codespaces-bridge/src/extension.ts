@@ -15,13 +15,12 @@
  * - **Clang Format**: Auto-configures code formatting for Arduino style
  *
  * Architecture:
- * - Server runs on localhost (default port 3001)
+ * - Server runs on localhost (default port 3000, setting arduinoBridge.serverPort)
  * - Browser opens with port forwarded URL for WebSerial access
  * - VS Code provides UI, compilation, and configuration
  * - Browser handles serial communication and firmware upload
  *
  * @module extension
- * @version 1.0.0
  */
 
 import * as vscode from "vscode";
@@ -423,9 +422,11 @@ async function setupClangFormat(
 /**
  * Called when the extension is deactivated
  */
-export function deactivate(): void {
+export function deactivate(): Promise<void> | undefined {
+  // Return the promise so VS Code waits for the server to close and for
+  // running arduino-cli child processes to be killed before shutting down.
   if (server?.isRunning()) {
-    server.stop().catch((err: Error) => {
+    return server.stop().catch((err: Error) => {
       if (outputChannel) {
         outputChannel.appendLine(
           `Error stopping server during deactivation: ${err.message || err}`,
@@ -433,4 +434,5 @@ export function deactivate(): void {
       }
     });
   }
+  return undefined;
 }

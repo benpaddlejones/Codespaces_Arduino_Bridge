@@ -424,8 +424,10 @@ export class LibraryManagerUI {
       } else if (this.searchQuery) {
         this.elements.list.innerHTML = `
           <div class="empty-state">
-            <p>No libraries found for "${this.searchQuery}"${
-          this.categoryFilter !== "All" ? " in " + this.categoryFilter : ""
+            <p>No libraries found for "${this.escapeHtml(this.searchQuery)}"${
+          this.categoryFilter !== "All"
+            ? " in " + this.escapeHtml(this.categoryFilter)
+            : ""
         }.</p>
             <p>Try a different search term or category.</p>
           </div>
@@ -483,6 +485,7 @@ export class LibraryManagerUI {
             architectures.length > 0
               ? `<span class="architectures">${architectures
                   .slice(0, 4)
+                  .map((arch) => this.escapeHtml(arch))
                   .join(", ")}${architectures.length > 4 ? "..." : ""}</span>`
               : ""
           }
@@ -493,9 +496,9 @@ export class LibraryManagerUI {
               .slice(0, 10)
               .map(
                 (v) =>
-                  `<option value="${v}" ${
+                  `<option value="${this.escapeHtml(v)}" ${
                     v === library.latestVersion ? "selected" : ""
-                  }>${v}${
+                  }>${this.escapeHtml(v)}${
                     v === library.latestVersion ? " (latest)" : ""
                   }</option>`
               )
@@ -504,7 +507,9 @@ export class LibraryManagerUI {
           ${
             isInstalled
               ? `
-            <span class="installed-badge">✓ ${library.installedVersion}</span>
+            <span class="installed-badge">✓ ${this.escapeHtml(
+              library.installedVersion,
+            )}</span>
             <button class="btn-remove" data-action="uninstall">Remove</button>
           `
               : `
@@ -600,10 +605,18 @@ export class LibraryManagerUI {
     }
   }
 
+  /**
+   * Escape a value for safe use in HTML text AND quoted attribute values.
+   * (The textContent/innerHTML trick does not escape quotes, so it is unsafe
+   * inside attributes such as data-name="...".)
+   */
   escapeHtml(text) {
-    const div = document.createElement("div");
-    div.textContent = text || "";
-    return div.innerHTML;
+    return String(text ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   // --- Custom Install Methods ---

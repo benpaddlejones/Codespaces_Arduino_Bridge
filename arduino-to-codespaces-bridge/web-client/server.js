@@ -16,7 +16,7 @@ import express from "express";
 import http from "http";
 import fs from "fs";
 import path from "path";
-import { spawn, exec } from "child_process";
+import { spawn, exec, execFile } from "child_process";
 import { fileURLToPath } from "url";
 import { serverLogger } from "./src/shared/Logger.js";
 import { success, failure, ErrorCodes } from "./src/shared/Result.js";
@@ -1563,9 +1563,16 @@ app.get("/api/board-details/:fqbn(*)", (req, res) => {
   if (!fqbn) {
     return res.status(400).json({ error: "Missing FQBN parameter" });
   }
+  // FQBNs are vendor:arch:board[:option=value,...]. Validate, and pass as an
+  // argv entry (execFile, no shell) so the value can never be run as a
+  // shell command.
+  if (!/^[\w.-]+:[\w.-]+:[\w.-]+(:[\w.=,-]+)?$/.test(fqbn)) {
+    return res.status(400).json({ error: "Invalid FQBN parameter" });
+  }
 
-  exec(
-    `arduino-cli board details --fqbn "${fqbn}" --format json`,
+  execFile(
+    "arduino-cli",
+    ["board", "details", "--fqbn", fqbn, "--format", "json"],
     (error, stdout, stderr) => {
       if (error) {
         console.error(`[Board Details] Error for ${fqbn}:`, error.message);
@@ -2000,7 +2007,10 @@ app.use((err, req, res, next) => {
 
 ensurePortAvailable(PORT)
   .then(() => {
-    server.listen(PORT, "0.0.0.0", () => {
+    // Loopback only: the Vite dev proxy and Codespaces port forwarding both
+    // connect via localhost, so there is no need to expose the API to the
+    // network.
+    server.listen(PORT, "127.0.0.1", () => {
       console.log(`Bridge API server running on port ${PORT}`);
       startHealthMonitor();
     });

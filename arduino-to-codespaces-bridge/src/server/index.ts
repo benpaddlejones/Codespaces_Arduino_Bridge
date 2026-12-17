@@ -28,7 +28,6 @@
  * - GET  /api/cli/libraries/* - Library management endpoints
  *
  * @module server
- * @version 1.0.18
  */
 
 import * as http from "http";
@@ -38,7 +37,7 @@ import * as fs from "fs";
 import * as vscode from "vscode";
 import { EventEmitter } from "events";
 import express, { Application, Request, Response, NextFunction } from "express";
-import { spawn, ChildProcess, exec } from "child_process";
+import { spawn, ChildProcess, execFile } from "child_process";
 import { buildIntelliSenseConfig } from "../config/intellisenseConfig";
 import {
   analyzeCompileError,
@@ -173,6 +172,15 @@ export class BridgeServer extends EventEmitter {
   private buildRoot: string;
   private cliPath: string = "arduino-cli";
   private activeProcesses: Set<ChildProcess> = new Set();
+  /** arduino-cli user/data directories, read once from `config dump`. */
+  private cliDirectoriesCache?: string[];
+  /**
+   * Tail of the queue that serialises arduino-cli operations which change
+   * state (compile, core/library install/upgrade/uninstall, index updates,
+   * board-URL edits). Running these concurrently can leave half-installed
+   * packages or two compiles writing into the same build directory.
+   */
+  private cliQueue: Promise<unknown> = Promise.resolve();
   private lastCoreIndexUpdate?: number;
   private lastLibraryIndexUpdate?: number;
   private cachedBoardUrls: string[] = [];
@@ -208,7 +216,16 @@ export class BridgeServer extends EventEmitter {
     this.serverVersion = this.resolveExtensionVersion(context);
 
     const config = vscode.workspace.getConfiguration("arduinoBridge");
-    this.port = config.get("serverPort") || 3000;
+    // Workspace settings are not type-checked by VS Code; only accept a
+    // real TCP port number.
+    const configuredPort = config.get<unknown>("serverPort");
+    this.port =
+      typeof configuredPort === "number" &&
+      Number.isInteger(configuredPort) &&
+      configuredPort > 0 &&
+      configuredPort < 65536
+        ? configuredPort
+        : 3000;
 
     // Prefer the arduino-cli bundled with the extension; fall back to PATH
     const localBin = path.join(context.extensionPath, "bin", "arduino-cli");
@@ -285,8 +302,25 @@ export class BridgeServer extends EventEmitter {
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("Referrer-Policy", "no-referrer");
       res.setHeader("X-Frame-Options", "DENY");
-      res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+      // A real CSP, so that even if some third-party data (board/library
+      // index fields, compiler output) slips past HTML escaping, the browser
+      // refuses to run injected script. Inline styles stay allowed because
+      // the UI and xterm set style attributes at runtime; inline script and
+      // eval are not.
+      res.setHeader("Content-Security-Policy", BridgeServer.CSP);
       res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+
+      // DNS-rebinding defence: an attacker's hostname that resolves to
+      // 127.0.0.1 would otherwise be treated by the browser as same-origin.
+      if (!this.isAllowedHost(req.headers.host)) {
+        this.log(`Blocked request with unexpected Host "${req.headers.host}"`);
+        res.status(403).json({
+          success: false,
+          error:
+            "Host not allowed. Add it to the arduinoBridge.allowedHosts setting if this is expected.",
+        });
+        return;
+      }
 
       const method = req.method.toUpperCase();
       const mutating =
@@ -295,17 +329,96 @@ export class BridgeServer extends EventEmitter {
         method === "PATCH" ||
         method === "DELETE";
 
-      if (mutating && req.headers["sec-fetch-site"] === "cross-site") {
-        this.log(`Blocked cross-site ${method} ${req.path}`);
+      // Only accept state-changing requests from this page itself
+      // ("same-origin"), direct user navigation ("none"), or non-browser
+      // clients that send no Fetch Metadata (the extension's own sync calls).
+      // "same-site" is rejected too: other localhost ports, or another
+      // forwarded port on the same parent domain, count as same-site.
+      const fetchSite = req.headers["sec-fetch-site"];
+      if (
+        mutating &&
+        fetchSite !== undefined &&
+        fetchSite !== "same-origin" &&
+        fetchSite !== "none"
+      ) {
+        this.log(`Blocked ${fetchSite} ${method} ${req.path}`);
         res.status(403).json({
           success: false,
-          error: "Cross-site requests are not allowed",
+          error: "Cross-origin requests are not allowed",
         });
         return;
       }
 
       next();
     });
+  }
+
+  /** Content-Security-Policy sent with every response. */
+  private static readonly CSP = [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+
+  /**
+   * Check the request's Host header against the hostnames this server is
+   * legitimately reached through: loopback (local port forwarding, the
+   * extension's own calls, the Vite dev proxy), the Codespaces
+   * port-forwarding domain, and any extra hosts the user configured.
+   *
+   * @param hostHeader Raw Host header (may include a port).
+   * @returns True if the request may proceed.
+   */
+  private isAllowedHost(hostHeader: string | undefined): boolean {
+    if (!hostHeader) {
+      // HTTP/1.0 or unusual non-browser client; browsers always send Host.
+      return true;
+    }
+
+    // Strip the port; handle bracketed IPv6 ("[::1]:3000") separately so
+    // the port regex can't eat part of the address.
+    const raw = hostHeader.trim().toLowerCase();
+    const ipv6 = raw.match(/^\[([^\]]+)\](?::\d+)?$/);
+    const host = ipv6 ? ipv6[1] : raw.replace(/:\d+$/, "");
+
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host.endsWith(".localhost")
+    ) {
+      return true;
+    }
+
+    const forwardingDomains = [
+      process.env.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN,
+      // Fallbacks if the env var is missing (e.g. older images).
+      "app.github.dev",
+      "preview.app.github.dev",
+      "githubpreview.dev",
+    ]
+      .filter((d): d is string => typeof d === "string" && d.length > 0)
+      .map((d) => d.toLowerCase().replace(/^\./, ""));
+    if (forwardingDomains.some((d) => host.endsWith(`.${d}`))) {
+      return true;
+    }
+
+    const extra = vscode.workspace
+      .getConfiguration("arduinoBridge")
+      .get<unknown>("allowedHosts", []);
+    return (
+      Array.isArray(extra) &&
+      extra.some(
+        (h) => typeof h === "string" && h.trim().toLowerCase() === host,
+      )
+    );
   }
 
   /**
@@ -328,6 +441,121 @@ export class BridgeServer extends EventEmitter {
   }
 
   /**
+   * Run `task` after every previously queued state-changing CLI operation
+   * has finished, so such operations never overlap. A failure in one task
+   * does not block the ones queued after it.
+   *
+   * @param task The work to run exclusively.
+   * @returns The task's result.
+   */
+  private withCliLock<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.cliQueue.then(task, task);
+    this.cliQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  /**
+   * Accept only Git URLs arduino-cli can clone over an authenticated or
+   * encrypted transport: https://, ssh://, or scp-style git@host:path.git.
+   * Rejects file://, plain http://, git's ext:: helper and flag-like values.
+   */
+  private isAllowedGitUrl(value: unknown): value is string {
+    if (!this.isSafeCliArg(value) || /\s/.test(value)) {
+      return false;
+    }
+    if (/^git@[\w.-]+:[\w./-]+\.git$/.test(value)) {
+      return true;
+    }
+    try {
+      const url = new URL(value);
+      return (
+        (url.protocol === "https:" || url.protocol === "ssh:") &&
+        url.hostname.length > 0
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Path shown to the browser: workspace-relative when inside the
+   * workspace, otherwise just the final segment.
+   */
+  private toDisplayPath(p: string): string {
+    const rel = path.relative(this.workspaceRoot, p);
+    return rel && !rel.startsWith("..") && !path.isAbsolute(rel)
+      ? rel
+      : path.basename(p);
+  }
+
+  /**
+   * Resolve a path to its canonical form (following symlinks) when it
+   * exists, so containment checks cannot be bypassed via a symlink.
+   */
+  private canonicalPath(p: string): string {
+    const resolved = path.resolve(p);
+    try {
+      return fs.realpathSync.native(resolved);
+    } catch {
+      return resolved;
+    }
+  }
+
+  /**
+   * True when `child` is `root` or inside it (both canonicalised).
+   */
+  private isPathInside(child: string, root: string): boolean {
+    const c = this.canonicalPath(child);
+    const r = this.canonicalPath(root);
+    return c === r || c.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
+  }
+
+  /**
+   * Directories a sketch requested by the web client may live in: the
+   * workspace folders, the bundled tool sketches, and arduino-cli's user and
+   * data directories (where library and core examples are installed).
+   * The arduino-cli directories are read once from `config dump` and cached.
+   */
+  private async getAllowedSketchRoots(): Promise<string[]> {
+    if (!this.cliDirectoriesCache) {
+      const dirs: string[] = [];
+      try {
+        const result = await this.runCliCommand(["config", "dump"], {
+          addJson: true,
+          timeoutMs: 10_000,
+        });
+        // arduino-cli 1.x nests settings under "config"; 0.x does not.
+        const directories =
+          result.data?.config?.directories ?? result.data?.directories ?? {};
+        for (const key of ["user", "data"]) {
+          if (typeof directories[key] === "string" && directories[key]) {
+            dirs.push(directories[key]);
+          }
+        }
+      } catch {
+        /* fall back to the defaults below */
+      }
+      if (dirs.length === 0) {
+        dirs.push(
+          path.join(os.homedir(), "Arduino"),
+          path.join(os.homedir(), ".arduino15"),
+        );
+      }
+      this.cliDirectoriesCache = dirs;
+    }
+
+    const workspaceDirs = (vscode.workspace.workspaceFolders ?? []).map(
+      (f) => f.uri.fsPath,
+    );
+    return [
+      this.workspaceRoot,
+      ...workspaceDirs,
+      path.join(this.context.extensionPath, "dist", "tools"),
+      ...this.cliDirectoriesCache,
+    ];
+  }
+
+  /**
    * Execute an arduino-cli command and capture structured output
    */
   private runCliCommand(
@@ -339,10 +567,31 @@ export class BridgeServer extends EventEmitter {
 
     return new Promise<CliCommandResult>((resolve) => {
       const start = Date.now();
-      const child = spawn(this.cliPath, cliArgs, {
-        env: process.env,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      // spawn() throws synchronously for some invalid arguments (e.g. a NUL
+      // byte). This promise must never reject: route handlers rely on it
+      // always resolving, and a rejection would leave the request (and the
+      // CLI queue) hanging.
+      let child: ChildProcess & {
+        stdout: NodeJS.ReadableStream;
+        stderr: NodeJS.ReadableStream;
+      };
+      try {
+        child = spawn(this.cliPath, cliArgs, {
+          env: process.env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (error: any) {
+        const message = error?.message || String(error);
+        this.log(`Failed to start arduino-cli: ${message}`);
+        resolve({
+          success: false,
+          log: message,
+          error: message,
+          rawOutput: "",
+          duration: 0,
+        });
+        return;
+      }
 
       this.activeProcesses.add(child);
 
@@ -362,6 +611,9 @@ export class BridgeServer extends EventEmitter {
         });
       };
 
+      // Escalate to SIGKILL if arduino-cli ignores SIGTERM (e.g. blocked
+      // in a download), so a timed-out command can never hang forever.
+      let killTimer: NodeJS.Timeout | undefined;
       const timeoutId =
         timeoutMs > 0
           ? setTimeout(() => {
@@ -371,20 +623,46 @@ export class BridgeServer extends EventEmitter {
               } catch (error) {
                 this.log(`Failed to kill arduino-cli process: ${error}`);
               }
+              killTimer = setTimeout(() => {
+                if (child.exitCode === null && child.signalCode === null) {
+                  this.log("arduino-cli ignored SIGTERM; sending SIGKILL");
+                  try {
+                    child.kill("SIGKILL");
+                  } catch {
+                    /* already gone */
+                  }
+                }
+              }, 5_000);
             }, timeoutMs)
           : undefined;
 
-      child.stdout.on("data", (data) => {
-        stdout += data.toString();
+      // Cap buffered output so a runaway command cannot exhaust the
+      // extension host's memory. Generous enough for large JSON search
+      // results, which must stay intact to parse.
+      const MAX_OUTPUT = 64 * 1024 * 1024;
+      let truncated = false;
+      const append = (current: string, data: Buffer): string => {
+        if (current.length >= MAX_OUTPUT) {
+          truncated = true;
+          return current;
+        }
+        return current + data.toString();
+      };
+
+      child.stdout.on("data", (data: Buffer) => {
+        stdout = append(stdout, data);
       });
 
-      child.stderr.on("data", (data) => {
-        stderr += data.toString();
+      child.stderr.on("data", (data: Buffer) => {
+        stderr = append(stderr, data);
       });
 
       child.on("error", (error) => {
         if (timeoutId) {
           clearTimeout(timeoutId);
+        }
+        if (killTimer) {
+          clearTimeout(killTimer);
         }
         finalize({
           success: false,
@@ -396,6 +674,14 @@ export class BridgeServer extends EventEmitter {
       child.on("close", (code) => {
         if (timeoutId) {
           clearTimeout(timeoutId);
+        }
+        if (killTimer) {
+          clearTimeout(killTimer);
+        }
+        if (truncated) {
+          this.log(
+            `arduino-cli output exceeded ${MAX_OUTPUT} bytes and was truncated (${cliArgs.join(" ")})`,
+          );
         }
 
         if (timedOut) {
@@ -738,11 +1024,12 @@ export class BridgeServer extends EventEmitter {
     });
 
     if (result.success && result.data) {
-      const urls =
-        result.data.board_manager?.additional_urls &&
-        Array.isArray(result.data.board_manager.additional_urls)
-          ? result.data.board_manager.additional_urls
-          : [];
+      // arduino-cli 1.x (the bundled version) nests settings under "config";
+      // 0.x put them at the top level.
+      const settings = result.data.config ?? result.data;
+      const urls = Array.isArray(settings.board_manager?.additional_urls)
+        ? settings.board_manager.additional_urls
+        : [];
       this.cachedBoardUrls = urls;
       return urls;
     }
@@ -829,8 +1116,10 @@ export class BridgeServer extends EventEmitter {
 
     this.app.post("/api/devices/learned", (req: Request, res: Response) => {
       const { vid, pid, fqbn } = req.body ?? {};
-      const vidNum = Number(vid);
-      const pidNum = Number(pid);
+      // The client sends WebSerial's numeric usbVendorId/usbProductId.
+      // Require real numbers: Number(true) === 1 and Number([5]) === 5.
+      const vidNum = typeof vid === "number" ? vid : NaN;
+      const pidNum = typeof pid === "number" ? pid : NaN;
       const validIds =
         Number.isInteger(vidNum) &&
         Number.isInteger(pidNum) &&
@@ -877,7 +1166,9 @@ export class BridgeServer extends EventEmitter {
       "/api/board-details/:fqbn",
       async (req: Request, res: Response) => {
         try {
-          const fqbn = decodeURIComponent(req.params.fqbn);
+          // Express has already percent-decoded route params; decoding again
+          // would mangle a literal "%" and throw on a malformed sequence.
+          const fqbn = req.params.fqbn;
           if (!this.isSafeCliArg(fqbn)) {
             return res
               .status(400)
@@ -911,13 +1202,22 @@ export class BridgeServer extends EventEmitter {
             .status(400)
             .json({ success: false, error: "Invalid board identifier" });
         }
-        let sketchPath: string | undefined =
-          req.body.sketchPath || req.body.path;
-        if (!sketchPath) {
+        let sketchPath: unknown = req.body.sketchPath || req.body.path;
+        if (typeof sketchPath !== "string" || sketchPath.length === 0) {
           return res
             .status(400)
             .json({ success: false, error: "sketchPath is required" });
         }
+        // eslint-disable-next-line no-control-regex
+        if (sketchPath.length > 1024 || /[\u0000-\u001f]/.test(sketchPath)) {
+          return res
+            .status(400)
+            .json({ success: false, error: "Invalid sketch path" });
+        }
+
+        // Browsers always send Fetch Metadata; the extension's own calls
+        // (Node fetch) do not.
+        const fromBrowser = req.headers["sec-fetch-site"] !== undefined;
 
         // Resolve bundled tool sketches (e.g. __TOOL__:i2c-scanner)
         if (sketchPath.startsWith("__TOOL__:")) {
@@ -930,9 +1230,31 @@ export class BridgeServer extends EventEmitter {
               .json({ success: false, error: "Unknown tool sketch" });
           }
           sketchPath = toolPath;
+        } else {
+          const resolved = path.resolve(
+            this.workspaceRoot,
+            sketchPath as string,
+          );
+          // Requests from the browser may only compile sketches in the
+          // workspace or in arduino-cli's own folders (library/core
+          // examples). The extension's "Compile Sketch" command sends no
+          // Fetch Metadata and may compile any .ino the user has open.
+          if (fromBrowser) {
+            const roots = await this.getAllowedSketchRoots();
+            if (!roots.some((root) => this.isPathInside(resolved, root))) {
+              return res.status(400).json({
+                success: false,
+                error:
+                  "Sketch path is outside the workspace and Arduino folders",
+              });
+            }
+          }
+          sketchPath = resolved;
         }
 
-        const result = await this.compileSketch(sketchPath, fqbn);
+        const result = await this.withCliLock(() =>
+          this.compileSketch(sketchPath as string, fqbn),
+        );
 
         // Enrich the response with the fields the web client expects
         // (log string + artifact URL) while preserving the original shape.
@@ -962,8 +1284,22 @@ export class BridgeServer extends EventEmitter {
         // ...and the full list so a sketch with several mistakes shows them all.
         const diagnostics = result.success ? [] : analyzeCompileErrors(log);
 
+        // Don't hand absolute container paths to the browser; the web
+        // client only needs the artifact URL. The VS Code command keeps them.
+        const publicResult = fromBrowser
+          ? {
+              ...result,
+              sketchPath: result.sketchPath
+                ? this.toDisplayPath(result.sketchPath)
+                : undefined,
+              hexPath: result.hexPath
+                ? this.toDisplayPath(result.hexPath)
+                : undefined,
+            }
+          : result;
+
         res.json({
-          ...result,
+          ...publicResult,
           log,
           artifact,
           missingIncludes,
@@ -1050,6 +1386,44 @@ export class BridgeServer extends EventEmitter {
       }
     });
 
+    // Serialise every state-changing core/library operation through the CLI
+    // queue (compile takes the same lock inside its handler). The lock is
+    // held until the response is done, so e.g. a library uninstall with its
+    // dependency clean-up runs as one unit, and the extension's startup
+    // environment sync cannot interleave with installs from the web client.
+    const exclusive = (
+      _req: Request,
+      res: Response,
+      next: NextFunction,
+    ): void => {
+      void this.withCliLock(
+        () =>
+          new Promise<void>((resolve) => {
+            // "close" fires after the response is sent or if the client
+            // disconnects, so the queue can never be wedged by a dead socket.
+            res.once("close", () => resolve());
+            next();
+          }),
+      );
+    };
+    this.app.post(
+      [
+        "/api/cli/cores/index/update",
+        "/api/cli/cores/urls/add",
+        "/api/cli/cores/urls/remove",
+        "/api/cli/cores/install",
+        "/api/cli/cores/upgrade",
+        "/api/cli/cores/uninstall",
+        "/api/cli/libraries/index/update",
+        "/api/cli/libraries/install",
+        "/api/cli/libraries/upgrade",
+        "/api/cli/libraries/uninstall",
+        "/api/cli/libraries/install-git",
+        "/api/cli/libraries/install-zip",
+      ],
+      exclusive,
+    );
+
     // Core management routes
     this.setupCoreRoutes();
 
@@ -1079,6 +1453,35 @@ export class BridgeServer extends EventEmitter {
         res.status(404).send("Web client not found");
       }
     });
+
+    // Final error handler. Without it Express answers body-parser failures
+    // (malformed JSON, payload too large) and any thrown handler error with
+    // an HTML page containing the stack trace, which the web client cannot
+    // parse and which exposes internal file paths.
+    this.app.use(
+      (err: any, _req: Request, res: Response, next: NextFunction): void => {
+        if (res.headersSent) {
+          next(err);
+          return;
+        }
+        const status =
+          typeof err?.status === "number" && err.status >= 400 && err.status < 600
+            ? err.status
+            : 500;
+        const message =
+          err?.type === "entity.parse.failed"
+            ? "Request body is not valid JSON"
+            : err?.type === "entity.too.large"
+              ? "Request body is too large"
+              : status < 500 && typeof err?.message === "string"
+                ? err.message
+                : "Internal server error";
+        if (status >= 500) {
+          this.log(`Unhandled error: ${err?.stack || err}`);
+        }
+        res.status(status).json({ success: false, error: message });
+      },
+    );
   }
 
   /**
@@ -1142,12 +1545,22 @@ export class BridgeServer extends EventEmitter {
             .json({ success: false, urls: [], error: "URL is required" });
         }
 
+        // Board package indexes are fetched over the network; refuse
+        // file://, javascript: and other schemes.
+        let protocol = "";
         try {
-          new URL(url);
+          protocol = new URL(url).protocol;
         } catch {
           return res
             .status(400)
             .json({ success: false, urls: [], error: "Invalid URL format" });
+        }
+        if (protocol !== "https:" && protocol !== "http:") {
+          return res.status(400).json({
+            success: false,
+            urls: [],
+            error: "Board manager URLs must start with https:// or http://",
+          });
         }
 
         if (!this.isSafeCliArg(url)) {
@@ -1213,6 +1626,11 @@ export class BridgeServer extends EventEmitter {
         const query = typeof req.query.q === "string" ? req.query.q : "";
         const args = ["core", "search"];
         if (query) {
+          if (!this.isSafeCliArg(query)) {
+            return res
+              .status(400)
+              .json({ success: false, platforms: [], error: "Invalid search query" });
+          }
           args.push(query);
         }
 
@@ -1300,7 +1718,10 @@ export class BridgeServer extends EventEmitter {
         }
         if (
           !this.isSafeCliArg(platformId) ||
+          // null/""/absent all mean "latest" (the environment sync sends
+          // null for unpinned requirements).
           (version !== undefined &&
+            version !== null &&
             version !== "" &&
             !this.isSafeCliArg(version))
         ) {
@@ -1428,6 +1849,13 @@ export class BridgeServer extends EventEmitter {
             error: "Search query is required",
           });
         }
+        if (!this.isSafeCliArg(query)) {
+          return res.status(400).json({
+            success: false,
+            libraries: [],
+            error: "Invalid search query",
+          });
+        }
 
         const result = await this.runCliCommand(["lib", "search", query], {
           addJson: true,
@@ -1527,7 +1955,10 @@ export class BridgeServer extends EventEmitter {
         }
         if (
           !this.isSafeCliArg(name) ||
+          // null/""/absent all mean "latest" (the environment sync sends
+          // null for unpinned requirements).
           (version !== undefined &&
+            version !== null &&
             version !== "" &&
             !this.isSafeCliArg(version))
         ) {
@@ -1585,7 +2016,9 @@ export class BridgeServer extends EventEmitter {
     this.app.post(
       "/api/cli/libraries/uninstall",
       async (req: Request, res: Response) => {
-        const { name, removeUnusedDeps = true } = req.body;
+        // Dependency clean-up is opt-in: a "dependency" may also have been
+        // installed deliberately, or be #included directly by a sketch.
+        const { name, removeUnusedDeps = false } = req.body;
         if (!name) {
           return res
             .status(400)
@@ -1697,6 +2130,13 @@ export class BridgeServer extends EventEmitter {
             .status(400)
             .json({ success: false, error: "Git URL is required" });
         }
+        if (!this.isAllowedGitUrl(url)) {
+          return res.status(400).json({
+            success: false,
+            error:
+              "Only https://, ssh:// or git@host:owner/repo.git URLs are supported",
+          });
+        }
 
         const result = await this.runCliCommand(
           ["lib", "install", "--git-url", url],
@@ -1712,11 +2152,36 @@ export class BridgeServer extends EventEmitter {
     this.app.post(
       "/api/cli/libraries/install-zip",
       async (req: Request, res: Response) => {
-        const { path: zipPath } = req.body;
-        if (!zipPath) {
+        const { path: zipPathInput } = req.body;
+        if (typeof zipPathInput !== "string" || !zipPathInput.trim()) {
           return res
             .status(400)
             .json({ success: false, error: "ZIP path is required" });
+        }
+
+        // Resolve relative paths against the workspace, and only accept an
+        // existing .zip file inside the workspace or Arduino folders.
+        const zipPath = path.resolve(this.workspaceRoot, zipPathInput.trim());
+        const roots = await this.getAllowedSketchRoots();
+        let isFile = false;
+        try {
+          isFile = fs.statSync(zipPath).isFile();
+        } catch {
+          /* handled below */
+        }
+        if (
+          !zipPath.toLowerCase().endsWith(".zip") ||
+          !roots.some((root) => this.isPathInside(zipPath, root))
+        ) {
+          return res.status(400).json({
+            success: false,
+            error: "ZIP file must be a .zip inside the workspace",
+          });
+        }
+        if (!isFile) {
+          return res
+            .status(400)
+            .json({ success: false, error: `ZIP file not found: ${zipPathInput}` });
         }
 
         const result = await this.runCliCommand(
@@ -1739,6 +2204,13 @@ export class BridgeServer extends EventEmitter {
             success: false,
             examples: [],
             error: "Library name is required",
+          });
+        }
+        if (!this.isSafeCliArg(libraryName)) {
+          return res.status(400).json({
+            success: false,
+            examples: [],
+            error: "Invalid library name",
           });
         }
 
@@ -2191,12 +2663,20 @@ export class BridgeServer extends EventEmitter {
    */
   private findProcessesUsingPort(port: number): Promise<number[]> {
     return new Promise((resolve) => {
-      const command =
-        process.platform === "win32"
-          ? `netstat -ano | findstr :${port}`
-          : `lsof -ti tcp:${port}`;
+      if (!Number.isInteger(port) || port <= 0 || port >= 65536) {
+        resolve([]);
+        return;
+      }
 
-      exec(command, (error, stdout) => {
+      // execFile (no shell): nothing from settings is ever interpreted as
+      // shell syntax. On Windows the ":port" filter is applied in JS rather
+      // than by piping into findstr.
+      const [file, args] =
+        process.platform === "win32"
+          ? ["netstat", ["-ano"]]
+          : ["lsof", ["-ti", `tcp:${port}`]];
+
+      execFile(file, args, (error, stdout) => {
         if (error || !stdout) {
           resolve([]);
           return;
@@ -2205,7 +2685,12 @@ export class BridgeServer extends EventEmitter {
         const lines = stdout
           .split(/\r?\n/)
           .map((line) => line.trim())
-          .filter(Boolean);
+          .filter(Boolean)
+          .filter(
+            (line) =>
+              process.platform !== "win32" ||
+              new RegExp(`:${port}\\b`).test(line),
+          );
 
         const pids = new Set<number>();
 

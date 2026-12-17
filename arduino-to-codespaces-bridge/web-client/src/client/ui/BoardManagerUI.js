@@ -442,9 +442,9 @@ export class BoardManagerUI {
     const versions = platform.versions || [platform.latestVersion];
 
     return `
-      <div class="platform-card ${isInstalled ? "installed" : ""}" data-id="${
-        platform.id
-      }">
+      <div class="platform-card ${isInstalled ? "installed" : ""}" data-id="${this.escapeHtml(
+        platform.id,
+      )}">
         <div class="platform-header">
           <h3>${this.escapeHtml(platform.name)}</h3>
           <span class="maintainer">by ${this.escapeHtml(
@@ -479,9 +479,9 @@ export class BoardManagerUI {
             ${versions
               .map(
                 (v) =>
-                  `<option value="${v}" ${
+                  `<option value="${this.escapeHtml(v)}" ${
                     v === platform.latestVersion ? "selected" : ""
-                  }>${v}${
+                  }>${this.escapeHtml(v)}${
                     v === platform.latestVersion ? " (latest)" : ""
                   }</option>`,
               )
@@ -490,7 +490,9 @@ export class BoardManagerUI {
           ${
             isInstalled
               ? `
-            <span class="installed-badge">✓ ${platform.installedVersion}</span>
+            <span class="installed-badge">✓ ${this.escapeHtml(
+              platform.installedVersion,
+            )}</span>
             ${
               platform.hasUpdate
                 ? `<button class="btn-upgrade" data-action="upgrade">Upgrade</button>`
@@ -550,10 +552,18 @@ export class BoardManagerUI {
     }
   }
 
+  /**
+   * Escape a value for safe use in HTML text AND quoted attribute values.
+   * (The textContent/innerHTML trick does not escape quotes, so it is unsafe
+   * inside attributes such as data-id="...".)
+   */
   escapeHtml(text) {
-    const div = document.createElement("div");
-    div.textContent = text || "";
-    return div.innerHTML;
+    return String(text ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   // --- Additional Board URLs Management ---

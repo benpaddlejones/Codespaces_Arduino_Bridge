@@ -22,6 +22,8 @@
  * @module services/environmentSync
  */
 
+import * as fs from "fs";
+import * as path from "path";
 import * as vscode from "vscode";
 import { BridgeServer } from "../server";
 import {
@@ -30,6 +32,7 @@ import {
   ensureEnvironmentConfig,
   readEnvironmentConfig,
   writeEnvironmentConfig,
+  serializeConfig,
   PlatformRequirement,
   LibraryRequirement,
 } from "../config/environmentConfig";
@@ -47,6 +50,12 @@ export class EnvironmentSyncController {
   private syncing = false;
   private pending = false;
   private needsSyncOnStart = true;
+  /**
+   * Content of the config file as this controller last wrote it. A watcher
+   * event whose file content matches this is our own write echoing back and
+   * is ignored; anything else is a user edit (or git pull) to apply.
+   */
+  private lastWrittenContent: string | undefined;
 
   constructor(
     private readonly workspaceRoot: string,
@@ -89,7 +98,7 @@ export class EnvironmentSyncController {
     );
 
     const scheduleSync = () => {
-      controller.scheduleSync();
+      void controller.onConfigFileChanged();
     };
 
     watcher.onDidCreate(scheduleSync);
@@ -99,6 +108,34 @@ export class EnvironmentSyncController {
     context.subscriptions.push(watcher);
 
     return controller;
+  }
+
+  /**
+   * React to a change of the config file on disk: apply the user's edits by
+   * installing anything newly required, but ignore the extension's own
+   * rewrites (which would otherwise trigger a pointless re-sync).
+   */
+  async onConfigFileChanged(): Promise<void> {
+    let content: string | undefined;
+    try {
+      content = await fs.promises.readFile(
+        path.join(this.workspaceRoot, CONFIG_FILE_NAME),
+        "utf8",
+      );
+    } catch {
+      content = undefined; // deleted - nothing to install
+    }
+    if (content === undefined || content === this.lastWrittenContent) {
+      return;
+    }
+
+    this.output.appendLine(
+      `[Env Sync] ${CONFIG_FILE_NAME} changed; installing any new requirements`,
+    );
+    // Mark the sync as wanted; scheduleSync alone is a no-op unless a sync
+    // is already pending or due at server start.
+    this.pending = true;
+    this.scheduleSync();
   }
 
   /** Schedule a sync run */
@@ -576,7 +613,10 @@ export class EnvironmentSyncController {
         .map(([key, fqbn]) => ({ key, fqbn }))
         .sort((a, b) => a.key.localeCompare(b.key));
 
-      // Write config
+      // Write config, recording the exact text first so the file watcher
+      // (which can fire before the write call returns) can tell our own
+      // write apart from a user edit.
+      this.lastWrittenContent = serializeConfig(config);
       await writeEnvironmentConfig(this.workspaceRoot, config);
 
       this.output.appendLine(

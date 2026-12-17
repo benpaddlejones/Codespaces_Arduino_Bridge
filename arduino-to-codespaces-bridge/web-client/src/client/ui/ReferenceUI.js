@@ -615,7 +615,11 @@ export class ReferenceUI {
       html = `
         <div class="no-results">
           <span class="no-results-icon">🔍</span>
-          <p>No functions found matching "${this.searchTerm}"</p>
+          <p>No functions found matching "${String(this.searchTerm)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")}"</p>
         </div>
       `;
     }
@@ -624,7 +628,13 @@ export class ReferenceUI {
 
     // Add click handlers for expandable cards
     this.contentEl.querySelectorAll(".function-card").forEach((card) => {
-      card.addEventListener("click", () => {
+      card.addEventListener("click", (event) => {
+        // Following the "Read more" link must not also toggle the card.
+        // (Handled here rather than via an inline onclick so the page works
+        // under a Content-Security-Policy that forbids inline script.)
+        if (event.target.closest(".read-more-link")) {
+          return;
+        }
         card.classList.toggle("expanded");
       });
     });
@@ -656,7 +666,7 @@ export class ReferenceUI {
             <span class="detail-label">Returns:</span>
             <span class="detail-value">${fn.returns}</span>
           </div>
-          <a href="${docUrl}" target="_blank" rel="noopener" class="read-more-link" onclick="event.stopPropagation();">
+          <a href="${docUrl}" target="_blank" rel="noopener" class="read-more-link">
             📖 Read more →
           </a>
         </div>

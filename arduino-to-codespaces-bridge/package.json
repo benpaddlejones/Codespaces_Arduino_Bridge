@@ -39,6 +39,13 @@
     "workspaceContains:**/*.ino"
   ],
   "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "The bridge runs arduino-cli and installs the boards and libraries listed in the workspace's arduino-requirements.txt, so it only runs in trusted workspaces."
+    },
+    "virtualWorkspaces": false
+  },
   "contributes": {
     "commands": [
       {
@@ -109,15 +116,19 @@
           "default": "arduino:avr:uno",
           "description": "Default board FQBN for compilation"
         },
-        "arduinoBridge.sketchPaths": {
-          "type": "array",
-          "default": [],
-          "description": "Additional paths to search for sketches"
-        },
         "arduinoBridge.showStatusBar": {
           "type": "boolean",
           "default": true,
           "description": "Show Arduino Bridge status in the status bar"
+        },
+        "arduinoBridge.allowedHosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "machine",
+          "markdownDescription": "Extra hostnames (without port) the bridge server accepts requests for. `localhost`, `127.0.0.1` and the GitHub Codespaces forwarding domain are always allowed. Only needed for other remote/port-forwarding setups."
         }
       }
     },
@@ -332,7 +343,11 @@
     "test:webclient": "node test/webclient.test.mjs",
     "test:serial-flow": "node test/serial-flow.test.mjs",
     "test:compile-feedback": "node test/compile-feedback.test.mjs",
-    "test:all": "node test/version.test.mjs && node test/meta.test.mjs && node test/contracts.test.mjs && node test/webclient.test.mjs && node test/serial-flow.test.mjs && node test/compile-feedback.test.mjs",
+    "test:server-api": "node test/server-api.test.mjs",
+    "test:client-render": "node test/client-render.test.mjs",
+    "test:env-sync": "node test/env-sync.test.mjs",
+    "test:consistency": "node test/consistency.test.mjs",
+    "test:all": "node test/version.test.mjs && node test/meta.test.mjs && node test/contracts.test.mjs && node test/webclient.test.mjs && node test/serial-flow.test.mjs && node test/compile-feedback.test.mjs && node test/consistency.test.mjs && node test/client-render.test.mjs && node test/env-sync.test.mjs && node test/server-api.test.mjs",
     "package": "vsce package",
     "publish": "vsce publish",
     "compile": "tsc -p ./"
@@ -351,6 +366,6 @@
     "typescript": "^5.3.2"
   },
   "dependencies": {
-    "express": "^4.21.2"
+    "express": "^4.22.3"
   }
 }
